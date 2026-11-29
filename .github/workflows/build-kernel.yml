@@ -1,0 +1,109 @@
+name: Build odin kernel with SukiSU
+
+# 浜戠缂栬瘧锛欼nkypen79/kernel_xiaomi_odin (sukisu 鍒嗘敮, Linux 5.4.302, CAF LA.UM.9.14)
+# 浜х墿锛欰nyKernel3 鍙埛 zip + 瑁?Image.gz
+
+on:
+  workflow_dispatch:
+    inputs:
+      branch:
+        description: 'kernel_xiaomi_odin 鍒嗘敮'
+        required: true
+        default: 'sukisu'
+      clang:
+        description: 'clang 鐗堟湰锛坺yc-clang 鐨?tag锛屽 21锛?
+        required: true
+        default: '21'
+  push:
+    branches: [ main ]
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 180
+
+    steps:
+      - name: 妫€鍑哄伐浣滄祦浠撳簱
+        uses: actions/checkout@v4
+
+      - name: 瀹夎渚濊禆
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq bc bison build-essential ccache cpio flex \
+            git libelf-dev libssl-dev python3 rsync zip unzip wget xz-utils
+
+      - name: 鎷夊彇鍐呮牳婧愮爜锛堟祬鍏嬮殕鎸囧畾鍒嗘敮锛?        run: |
+          git clone --depth=1 -b "${{ github.event.inputs.branch || 'sukisu' }}" \
+            https://github.com/Inkypen79/kernel_xiaomi_odin.git kernel
+          cd kernel
+          echo "HEAD: $(git log -1 --format='%h %s')"
+          ls arch/arm64/configs/ | head -20
+
+      - name: 鍑嗗 clang 宸ュ叿閾?        run: |
+          set -e
+          CLANG_TAG="${{ github.event.inputs.clang || '21' }}"
+          # 浼樺厛鐢?zyc-clang锛堢ぞ鍖哄父鐢ㄧ殑 android clang 鎵撳寘锛夛紝澶辫触鍒欓€€鍥?AOSP prebuilt
+          if wget -q "https://github.com/ZyCromerZ/Clang/releases/download/${CLANG_TAG}.0.0-release/Clang-${CLANG_TAG}.0.0-$(date +%Y%m%d).tar.gz" -O /tmp/clang.tar.gz 2>/dev/null; then
+            mkdir -p clang && tar -xf /tmp/clang.tar.gz -C clang --strip-components=1
+          else
+            echo "zyc-clang 涓嬭浇澶辫触锛屾敼鐢?AOSP prebuilt"
+            git clone --depth=1 https://github.com/LineageOS/android_prebuilts_clang_kernel_linux-x86_clang-r547379.git clang
+          fi
+          ./clang/bin/clang --version | head -2
+
+      - name: 閰嶇疆 defconfig
+        run: |
+          cd kernel
+          export PATH="$GITHUB_WORKSPACE/clang/bin:$PATH"
+          make ARCH=arm64 O=out LLVM=1 odin_defconfig
+
+      - name: 缂栬瘧鍐呮牳
+        run: |
+          cd kernel
+          export PATH="$GITHUB_WORKSPACE/clang/bin:$PATH"
+          make ARCH=arm64 O=out LLVM=1 -j"$(nproc)" 2>&1 | tee ../build.log | tail -40
+          ls -lh out/arch/arm64/boot/
+
+      - name: 鎵撳寘 AnyKernel3
+        run: |
+          set -e
+          cd "$GITHUB_WORKSPACE"
+          git clone --depth=1 https://github.com/osm0sis/AnyKernel3.git ak3
+          rm -rf ak3/.git ak3/README.md
+          IMG=$(ls kernel/out/arch/arm64/boot/Image* | head -1)
+          echo "浣跨敤鍐呮牳: $IMG"
+          cp "$IMG" ak3/
+          cat > ak3/anykernel.sh <<'AK3'
+          ### AnyKernel3 for Xiaomi MIX 4 (odin), non-GKI 5.4.302
+          kernel.string=odin 5.4.302 + SukiSU-Nova
+          do.devicecheck=1
+          do.modules=0
+          do.systemless=1
+          do.cleanup=1
+          do.cleanuponabort=0
+          device.name1=odin
+          device.name2=MIX4
+          device.name3=2106118C
+          BLOCK=/dev/block/bootdevice/by-name/boot
+          IS_SLOT_DEVICE=1
+          SLOT_SELECT=active
+          . $AK3DIR/tools/ak3-core.sh
+          if [ -f $AK3DIR/Image ]; then
+            split_boot
+            flash_boot
+          elif [ -f $AK3DIR/Image.gz ]; then
+            split_boot
+            flash_boot
+          fi
+          AK3
+          cd ak3 && zip -r9 "../odin-sukisu-ak3.zip" . -x '*.git*'
+
+      - name: 涓婁紶浜х墿
+        uses: actions/upload-artifact@v4
+        with:
+          name: odin-kernel-sukisu
+          path: |
+            odin-sukisu-ak3.zip
+            kernel/out/arch/arm64/boot/Image*
+            build.log
+          if-no-files-found: warn
